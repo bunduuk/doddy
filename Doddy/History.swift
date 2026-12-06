@@ -95,7 +95,8 @@ extension DownloadItem {
             resume.dest = URL(fileURLWithPath: d)
             resume.total = s.total
             resume.ranged = s.ranged
-            resume.segs = s.segs
+            // A damaged or hand-edited history must not crash the app: keep only well-formed pieces.
+            resume.segs = s.segs.filter { $0.count == 3 && $0[0] >= 0 && $0[0] <= $0[2] + 1 }
             resume.etag = s.etag
             resume.lastModified = s.lastModified
         }
@@ -122,6 +123,7 @@ extension DownloadManager {
     private static var historyURL: URL { Paths.support.appendingPathComponent("history.json") }
 
     func saveHistory(force: Bool = false) {
+        guard historyLoaded else { return }
         saveTick += 1
         guard force || saveTick % 4 == 0 else { return }
         if !force {
@@ -142,10 +144,12 @@ extension DownloadManager {
         let write = {
             let enc = JSONEncoder()
             enc.outputFormatting = [.sortedKeys]
-            guard let data = try? enc.encode(snaps), data != previous else { return nil as Data? }
+            guard let data = try? enc.encode(snaps) else { return nil as Int? }
+            let fp = Self.fingerprint(data)
+            guard fp != previous else { return nil as Int? }
             try? data.write(to: url, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            return data
+            return fp
         }
         if force {                       // quitting: finish before the app exits
             if let d = write() { lastSavedHistory = d }
@@ -163,11 +167,38 @@ extension DownloadManager {
         }
     }
 
+    /// Hashes every byte (Data's own hash looks only at the first few), to tell whether the file would change.
+    nonisolated static func fingerprint(_ data: Data) -> Int {
+        var h = Hasher()
+        data.withUnsafeBytes { h.combine(bytes: $0) }
+        return h.finalize()
+    }
+
+    /// Reads and decodes the saved list off the main thread, so a long history does not hold up the window.
     func loadHistory() {
-        guard let data = try? Data(contentsOf: Self.historyURL),
-              let saved = try? JSONDecoder().decode([SavedItem].self, from: data) else { return }
-        items = saved.map { DownloadItem(saved: $0) }
-        lastSavedHistory = data
-        pump()
+        let url = Self.historyURL
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let data = try? Data(contentsOf: url),
+                  let saved = try? JSONDecoder().decode([SavedItem].self, from: data) else {
+                if FileManager.default.fileExists(atPath: url.path) {
+                    // Unreadable: keep a copy before the next save replaces it.
+                    try? FileManager.default.copyItem(at: url, to: url.appendingPathExtension("damaged"))
+                }
+                await MainActor.run { self?.historyLoaded = true }
+                return
+            }
+            let fp = Self.fingerprint(data)
+            await MainActor.run {
+                guard let self else { return }
+                let loaded = saved.map { DownloadItem(saved: $0) }
+                // Anything added while the file was being read stays on top.
+                let known = Set(self.items.map(\.id))
+                self.items += loaded.filter { !known.contains($0.id) }
+                self.lastSavedHistory = fp
+                self.historyLoaded = true
+                self.pump()
+                self.refreshMissing()
+            }
+        }
     }
 }

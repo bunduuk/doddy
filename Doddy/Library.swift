@@ -8,7 +8,7 @@ import AVFoundation
 
 enum ThumbCache {
     private static let cache: NSCache<NSString, NSImage> = {
-        let c = NSCache<NSString, NSImage>(); c.countLimit = 300; return c
+        let c = NSCache<NSString, NSImage>(); c.countLimit = 120; return c   // ~20 MB at most; the list shows ~10 at a time
     }()
 
     private static let failLock = NSLock()
@@ -416,8 +416,12 @@ enum Preview {
         var written = 0
         for n in names {
             guard let idx = Int(n.dropFirst(4).dropLast(4)), idx == expected else { break }
-            guard let d = try? Data(contentsOf: dir.appendingPathComponent(n)) else { break }
-            try? h.write(contentsOf: d)
+            let ok: Bool = autoreleasepool {   // one part in memory at a time
+                guard let d = try? Data(contentsOf: dir.appendingPathComponent(n), options: .alwaysMapped) else { return false }
+                try? h.write(contentsOf: d)
+                return true
+            }
+            guard ok else { break }
             expected += 1; written += 1
         }
         return written > 0 ? out : nil

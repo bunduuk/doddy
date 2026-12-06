@@ -10,10 +10,13 @@ final class DownloadManager: ObservableObject {
     var saveTick = 0
     var lastSaveSig = 0   // what the list looked like at the last save: nothing changed, nothing to encode
     @Published var holdUntil: Date?     // scheduler: new downloads wait until then
+    @Published var missingIDs: Set<UUID> = []   // finished downloads whose file is gone (see refreshMissing)
+    private var missingTick = 0
     var holdMinutes = -1
     var wasBusy = false
-    var lastSavedHistory = Data()
+    var lastSavedHistory = 0   // fingerprint of the last history.json written (not a copy of it)
     var saving = false
+    var historyLoaded = false   // nothing is saved before the old list is read, so it can never be overwritten
     var lastClipboardCount = NSPasteboard.general.changeCount
 
     init() {
@@ -35,13 +38,21 @@ final class DownloadManager: ObservableObject {
                 self?.saveHistory()
                 self?.tickSchedule()
                 self?.pollClipboard()
-                if let s = self { DockStatus.update(items: s.items) }
+                if let s = self {
+                    DockStatus.update(items: s.items)
+                    s.missingTick += 1
+                    if s.missingTick % 120 == 0 { s.refreshMissing() }   // once a minute
+                }
             }
         }
         Task { @MainActor [weak self] in self?.loadHistory() }   // after the app has finished launching
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 30_000_000_000)
             if let self { Maintenance.autoClean(manager: self) }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshMissing() }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
                                                object: nil, queue: .main) { [weak self] _ in
@@ -74,7 +85,9 @@ final class DownloadManager: ObservableObject {
             guard let data = try? Data(contentsOf: f) else { continue }
             try? FileManager.default.removeItem(at: f) // claim it so it runs once
             let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            Task.detached(priority: .userInitiated) {
+            // listFormats waits for yt-dlp (seconds). A plain thread, not the shared task pool: a few of these
+            // at once must never hold up the downloads that run on that pool.
+            DispatchQueue.global(qos: .userInitiated).async {
                 let result = HostMode.listFormats(obj)
                 if let out = try? JSONSerialization.data(withJSONObject: result) {
                     try? out.write(to: resURL, options: .atomic)
@@ -282,20 +295,46 @@ final class DownloadManager: ObservableObject {
 
     // MARK: Files that are gone
 
-    /// True when a finished download's file is no longer where Doddy saved it.
-    func fileIsMissing(_ item: DownloadItem) -> Bool {
-        guard item.state == .done, let u = item.outputURL else { return false }
-        return !FileManager.default.fileExists(atPath: u.path)
+    /// True when a finished download's file is no longer where Doddy saved it. Answered from a cache, so drawing
+    /// the list never touches the disk; the cache is refreshed in the background (see refreshMissing).
+    func fileIsMissing(_ item: DownloadItem) -> Bool { item.state == .done && missingIDs.contains(item.id) }
+
+    /// Finished downloads whose file was deleted or moved away (as of the last check).
+    var missingItems: [DownloadItem] { missingIDs.isEmpty ? [] : items.filter { fileIsMissing($0) } }
+
+    /// Looks again at which finished files are gone, off the main thread. Cheap enough to run every minute
+    /// and whenever Doddy comes to the front (when files are most likely to have been moved).
+    func refreshMissing() {
+        let check: [(UUID, String)] = items.compactMap { i in
+            guard i.state == .done, let u = i.outputURL else { return nil }
+            return (i.id, u.path)
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            let fm = FileManager.default
+            let gone = Set(check.filter { !fm.fileExists(atPath: $0.1) }.map(\.0))
+            await MainActor.run {
+                guard let self, self.missingIDs != gone else { return }
+                self.missingIDs = gone
+            }
+        }
     }
 
-    /// Finished downloads whose file was deleted or moved away.
-    var missingItems: [DownloadItem] { items.filter { fileIsMissing($0) } }
+    /// The same check, done now; used right before asking the user, so the list shown is exact.
+    func refreshMissingNow() {
+        let fm = FileManager.default
+        missingIDs = Set(items.compactMap { i in
+            guard i.state == .done, let u = i.outputURL, !fm.fileExists(atPath: u.path) else { return nil }
+            return i.id
+        })
+    }
 
     /// Takes those entries off the list. Nothing on disk is touched (the files are already gone).
     func clearMissing() {
-        let gone = Set(missingItems.map(\.id))
+        refreshMissingNow()
+        let gone = missingIDs
         guard !gone.isEmpty else { return }
         items.removeAll { gone.contains($0.id) }
+        missingIDs = []
         pump()
     }
 
@@ -508,7 +547,9 @@ final class DownloadManager: ObservableObject {
             item.retries = 0
             item.progress = 1
             item.speed = ""
+            item.history = []          // the speed graph is only shown while downloading
             item.state = .done
+            missingIDs.remove(item.id)
             Notifier.post("Download finished", out.lastPathComponent, file: out)
             Sounds.finished()
         } catch is CancellationError {

@@ -169,7 +169,7 @@ final class AppActivity: ObservableObject {
 struct Shimmer: View {
     @ObservedObject private var act = AppActivity.shared
     var body: some View {
-        TimelineView(.animation(minimumInterval: nil, paused: !act.active)) { ctx in
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !act.active)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             let phase = t.truncatingRemainder(dividingBy: 1.6) / 1.6
             GeometryReader { g in
@@ -189,7 +189,7 @@ struct Bouncer: View {
     var width: CGFloat
     var height: CGFloat
     var body: some View {
-        TimelineView(.animation(minimumInterval: nil, paused: !act.active)) { ctx in
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !act.active)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             let seg = width * 0.3
             let x = (width - seg) * CGFloat(0.5 + 0.5 * sin(t * 2.4))
@@ -220,7 +220,7 @@ struct ProgressRing: View {
                     .rotationEffect(.degrees(-90))
                     .animation(.easeOut(duration: 0.4), value: v)
             } else {
-                TimelineView(.animation(minimumInterval: nil, paused: !act.active)) { ctx in
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !act.active)) { ctx in
                     let t = ctx.date.timeIntervalSinceReferenceDate
                     Circle()
                         .trim(from: 0, to: 0.28)
@@ -324,7 +324,8 @@ func formatDuration(_ s: TimeInterval) -> String {
 struct GradientLine: View {
     @ObservedObject private var act = AppActivity.shared
     var body: some View {
-        TimelineView(.animation(minimumInterval: nil, paused: !act.active)) { ctx in
+        // A 6-second drift looks the same at 15 frames a second as at 120, for a fraction of the work.
+        TimelineView(.animation(minimumInterval: 1.0 / 15, paused: !act.active)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             let shift = CGFloat((t / 6).truncatingRemainder(dividingBy: 1))
             ZStack {

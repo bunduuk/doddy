@@ -44,6 +44,11 @@ final class RangedDownloader: NSObject, URLSessionDataDelegate {
     private var continuation: CheckedContinuation<Void, Error>?
     private var lastTick = Date()
     private var lastBytes: Int64 = 0
+    /// Bytes received but not yet on disk, per connection. Writing in ~1 MB blocks instead of every network
+    /// chunk (often 16-64 KB) cuts the number of disk writes by 20-60 times.
+    private var buffers: [Int: Data] = [:]
+    private static let flushSize = 1 << 20
+    private static let speedFormat: ByteCountFormatter = { let f = ByteCountFormatter(); f.countStyle = .file; return f }()
 
     init(url: URL, headers: [String: String], dest: URL, total: Int64,
          ranged: Bool, connections: Int, progress: @escaping ProgressFn, box: ResumeBox? = nil) {
@@ -57,17 +62,49 @@ final class RangedDownloader: NSObject, URLSessionDataDelegate {
         self.box = box
     }
 
+    /// Where a connection's data on disk ends (what is still in memory is not counted). Call with the lock held.
+    private func onDisk(_ id: Int) -> Int64 {
+        (offsets[id] ?? 0) - Int64(buffers[id]?.count ?? 0)
+    }
+
+    /// Writes what a connection holds in memory to its place in the file. Call with the lock held.
+    private func flush(_ id: Int) throws {
+        guard let data = buffers[id], !data.isEmpty, let fd = handle?.fileDescriptor else { return }
+        var at = off_t(onDisk(id))
+        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard var p = raw.baseAddress else { return }
+            var left = raw.count
+            while left > 0 {
+                let n = pwrite(fd, p, left, at)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw DLError.msg(errno == ENOSPC ? "The disk is full." : "Could not write the file (\(String(cString: strerror(errno)))).")
+                }
+                left -= n; at += off_t(n); p += n
+            }
+        }
+        buffers[id] = nil
+    }
+
+    /// Writes everything held in memory. Call with the lock held. Errors are left to the next write to report.
+    private func flushAll() {
+        for id in Array(buffers.keys) { try? flush(id) }
+    }
+
+    /// The pieces as they stand on disk: [start, next, end]. Call with the lock held.
+    private func diskSegs() -> [[Int64]] {
+        segInfo.sorted { $0.value.0 < $1.value.0 }.map { id, se in
+            [se.0, min(max(onDisk(id), se.0), se.1 + 1), se.1]
+        }
+    }
+
     /// Remembers how far each segment got, so a later run can continue from there.
     private func saveSnapshot() {
         lock.lock()
         defer { lock.unlock() }
+        flushAll()
         guard let box, ranged else { return }
-        var segs: [[Int64]] = []
-        for (id, se) in segInfo {
-            segs.append([se.0, min(offsets[id] ?? se.0, se.1 + 1), se.1])
-        }
-        segs.sort { $0[0] < $1[0] }
-        box.segs = segs
+        box.segs = diskSegs()
     }
 
     func run() async throws {
@@ -81,7 +118,15 @@ final class RangedDownloader: NSObject, URLSessionDataDelegate {
         cfg.timeoutIntervalForRequest = 60
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
 
-        defer { try? handle?.close() }
+        defer {
+            // Late answers from the network may still arrive: they find no file instead of a closed one
+            // (writing to a closed FileHandle raises an exception Swift cannot catch).
+            lock.lock()
+            let h = handle
+            handle = nil
+            lock.unlock()
+            try? h?.close()
+        }
 
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
@@ -138,8 +183,17 @@ final class RangedDownloader: NSObject, URLSessionDataDelegate {
         }
     }
 
-    private func finish(_ error: Error?) {
-        if error != nil { saveSnapshot() }
+    private func finish(_ failure: Error?) {
+        var error = failure
+        if error != nil {
+            saveSnapshot()
+        } else {
+            lock.lock()
+            for id in Array(buffers.keys) {
+                do { try flush(id) } catch let writeError { if error == nil { error = writeError } }
+            }
+            lock.unlock()
+        }
         lock.lock()
         let c = continuation
         continuation = nil
@@ -194,7 +248,7 @@ final class RangedDownloader: NSObject, URLSessionDataDelegate {
         if wait > 0 { Thread.sleep(forTimeInterval: wait) }
         lock.lock()
         defer { lock.unlock() }
-        guard let handle else { return }
+        guard handle != nil, continuation != nil else { return }
         let id = dataTask.taskIdentifier
         let off = offsets[id] ?? 0
         var chunk = data
@@ -207,17 +261,18 @@ final class RangedDownloader: NSObject, URLSessionDataDelegate {
                 dataTask.cancel()
             }
         }
-        do {
-            if !chunk.isEmpty {
-                try handle.seek(toOffset: UInt64(off))
-                try handle.write(contentsOf: chunk)
-            }
-        } catch {
-            DispatchQueue.global().async { self.finish(error) }
-            return
+        if !chunk.isEmpty {
+            if buffers[id] == nil { buffers[id] = Data(capacity: Self.flushSize + 128 * 1024) }
+            buffers[id]!.append(chunk)
         }
         offsets[id] = off + Int64(chunk.count)
         received += Int64(chunk.count)
+        if (buffers[id]?.count ?? 0) >= Self.flushSize || cutDone.contains(id) {
+            do { try flush(id) } catch {
+                DispatchQueue.global().async { self.finish(error) }
+                return
+            }
+        }
 
         let now = Date()
         let dt = now.timeIntervalSince(lastTick)
@@ -226,18 +281,14 @@ final class RangedDownloader: NSObject, URLSessionDataDelegate {
             lastTick = now
             lastBytes = received
             if let box, ranged {
-                box.segs = segInfo.sorted { $0.value.0 < $1.value.0 }.map { id, se in
-                    [se.0, min(offsets[id] ?? se.0, se.1 + 1), se.1]
-                }
+                box.segs = diskSegs()   // only what is really on disk, so a crash never leaves a hole marked as done
                 box.fractions = segInfo.sorted { $0.value.0 < $1.value.0 }.map { id, se in
                     let len = Double(se.1 - se.0 + 1)
                     return len > 0 ? min(1, max(0, Double((offsets[id] ?? se.0) - se.0) / len)) : 1
                 }
             }
             let frac = total > 0 ? Double(received) / Double(total) : -1
-            let fmt = ByteCountFormatter()
-            fmt.countStyle = .file
-            progress(frac, fmt.string(fromByteCount: Int64(bps)) + "/s")
+            progress(frac, Self.speedFormat.string(fromByteCount: Int64(bps)) + "/s")
         }
     }
 
@@ -272,6 +323,11 @@ final class RangedDownloader: NSObject, URLSessionDataDelegate {
             if !wasCut { finish(error); return }   // a shortened piece that was cancelled at its new end is a success
         }
         lock.lock()
+        do { try flush(id) } catch {
+            lock.unlock()
+            finish(error)
+            return
+        }
         finishedTasks.insert(id)
         pending -= 1
         var thief: URLSessionDataTask?
@@ -494,11 +550,14 @@ enum Downloaders {
                 for i in Array(pending) {
                     let raw = partsDir.appendingPathComponent("\(i).raw")
                     if fm.fileExists(atPath: raw.path) {
-                        let data = try Data(contentsOf: raw)
-                        try fh.seek(toOffset: UInt64(Int64(i) * chunk))
-                        try fh.write(contentsOf: data)
+                        let n: Int = try autoreleasepool {
+                            let data = try Data(contentsOf: raw, options: .alwaysMapped)
+                            try fh.seek(toOffset: UInt64(Int64(i) * chunk))
+                            try fh.write(contentsOf: data)
+                            return data.count
+                        }
                         try? fm.removeItem(at: raw)
-                        written += Int64(data.count)
+                        written += Int64(n)
                         pending.remove(i)
                         got = true
                     }

@@ -4,11 +4,15 @@ import ServiceManagement
 
 enum Page: Hashable { case all, active, done, failed, stats, setup }
 
+/// A counter SwiftUI does not watch.
+final class SecondCounter { var n = 0 }
+
 struct ContentView: View {
     @EnvironmentObject var manager: DownloadManager
     @State private var page: Page = .all
     @State private var tick = 0
     @State private var stateKey = 0
+    @State private var seconds = SecondCounter()   // a plain box: counting must not itself redraw the window
     @ObservedObject private var act = AppActivity.shared
     @State private var query = ""
     @AppStorage("onboardingDone") private var onboardingDone = false
@@ -59,12 +63,13 @@ struct ContentView: View {
                 .background(WindowTweaks())
         }
         .onReceive(timer) { _ in
-            // Redraw every second while downloading; when idle, only when a download's state changed
-            // (the sidebar counts and the list follow the states).
+            // Each row follows its own download, so the whole list is redrawn only when the counts could change
+            // (a state, or a queued download starting to wait), plus every 5 seconds while downloading as a safety net.
             var h = Hasher()
-            for i in manager.items { h.combine(i.id); h.combine(i.state.key) }
+            for i in manager.items { h.combine(i.id); h.combine(i.state.key); h.combine(i.waiting) }
             let key = h.finalize()
-            if manager.activeCount > 0 || key != stateKey { stateKey = key; tick += 1 }
+            seconds.n += 1
+            if key != stateKey || (seconds.n % 5 == 0 && manager.activeCount > 0) { stateKey = key; tick += 1 }
         }
         .onAppear { if !onboardingDone { showTour = true } }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("doddyShowTour"))) { _ in showTour = true }
@@ -172,6 +177,7 @@ struct ContentView: View {
     }
 
     private func confirmClearMissing() {
+        manager.refreshMissingNow()
         let gone = manager.missingItems
         guard !gone.isEmpty else { return }
         let a = NSAlert()

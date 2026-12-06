@@ -556,10 +556,11 @@ extension Downloaders {
             fm.createFile(atPath: joined.path, contents: nil)
             let out = try FileHandle(forWritingTo: joined)
             do {
-                if isFMP4 { try out.write(contentsOf: try Data(contentsOf: initFile)) }
+                // Mapped and released part by part: joining a 2 GB video must not need 2 GB of memory.
+                if isFMP4 { try autoreleasepool { try out.write(contentsOf: try Data(contentsOf: initFile, options: .alwaysMapped)) } }
                 for s in playlist.segments {
                     try Task.checkCancellation()
-                    try out.write(contentsOf: try Data(contentsOf: partFile(s)))
+                    try autoreleasepool { try out.write(contentsOf: try Data(contentsOf: partFile(s), options: .alwaysMapped)) }
                 }
                 try out.close()
             } catch {

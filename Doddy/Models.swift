@@ -318,15 +318,25 @@ enum AppLog {
     /// Strips everything that could identify the person or what they watch, before a line reaches the file:
     /// links shrink to site + file type, cookies and tokens go, home-folder names, e-mail addresses and
     /// IP addresses go. Only what is needed to work out a problem stays.
+    /// Compiled once: building a regular expression costs far more than running it, and every log line uses them.
+    private static func re(_ p: String) -> NSRegularExpression? { try? NSRegularExpression(pattern: p) }
+    private static let reCookie = re("(?i)(cookie[\"']?\\s*[:=]\\s*)[^\\n]*")
+    private static let reAuth = re("(?i)(authorization[\"']?\\s*[:=]\\s*)[^\\n]*")
+    private static let reLink = re("https?://[^\\s\"'|)>\\]]+")
+    private static let reHome = re("/Users/[^/\\s]+/")
+    private static let reEmail = re("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
+    private static let reIP = re("\\b\\d{1,3}(\\.\\d{1,3}){3}\\b")
+    private static let reID = re("[A-Za-z0-9_-]{32,}")
+
     static func clean(_ input: String) -> String {
         var t = input
-        func regex(_ pattern: String, _ template: String) {
-            guard let re = try? NSRegularExpression(pattern: pattern) else { return }
+        func apply(_ re: NSRegularExpression?, _ template: String) {
+            guard let re else { return }
             t = re.stringByReplacingMatches(in: t, range: NSRange(t.startIndex..., in: t), withTemplate: template)
         }
-        regex("(?i)(cookie[\"']?\\s*[:=]\\s*)[^\\n]*", "$1<hidden>")
-        regex("(?i)(authorization[\"']?\\s*[:=]\\s*)[^\\n]*", "$1<hidden>")
-        if let re = try? NSRegularExpression(pattern: "https?://[^\\s\"'|)>\\]]+") {
+        apply(reCookie, "$1<hidden>")
+        apply(reAuth, "$1<hidden>")
+        if let re = reLink {
             let ns = t as NSString
             var out = ""
             var last = 0
@@ -338,10 +348,10 @@ enum AppLog {
             out += ns.substring(from: last)
             t = out
         }
-        regex("/Users/[^/\\s]+/", "~/")
-        regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "<email>")
-        regex("\\b\\d{1,3}(\\.\\d{1,3}){3}\\b", "<ip>")
-        regex("[A-Za-z0-9_-]{32,}", "<id>")
+        apply(reHome, "~/")
+        apply(reEmail, "<email>")
+        apply(reIP, "<ip>")
+        apply(reID, "<id>")
         return t
     }
 
