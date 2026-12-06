@@ -245,6 +245,67 @@ private func aesDecrypt(_ data: Data, key: Data, iv: [UInt8]) throws -> Data {
 }
 
 extension Downloaders {
+    /// Writes the files one after another into `dest`, one in memory at a time.
+    static func concat(_ files: [URL], to dest: URL) throws {
+        FileManager.default.createFile(atPath: dest.path, contents: nil)
+        let out = try FileHandle(forWritingTo: dest)
+        defer { try? out.close() }
+        for f in files {
+            try Task.checkCancellation()
+            try autoreleasepool { try out.write(contentsOf: try Data(contentsOf: f, options: .alwaysMapped)) }
+        }
+    }
+
+    /// Runs ffmpeg with the parts fed through its input, in order, and returns its exit code.
+    /// Anything that goes wrong while feeding it (a part missing, ffmpeg stopping early) counts as a failure.
+    static func ffmpegFromParts(_ ff: String, _ inputs: [URL], to target: URL,
+                                progress: @escaping ProgressFn) async throws -> Int32 {
+        // Writing to a program that has already quit must give an error, not end Doddy.
+        signal(SIGPIPE, SIG_IGN)
+        let fm = FileManager.default
+        let total = max(inputs.reduce(Int64(0)) { sum, f in
+            sum + ((try? fm.attributesOfItem(atPath: f.path)[.size] as? NSNumber)?.int64Value ?? 0)
+        }, 1)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: ff)
+        p.arguments = ["-y", "-nostats", "-loglevel", "error", "-i", "pipe:0", "-c", "copy", target.path]
+        p.environment = Tools.environment
+        let input = Pipe()
+        p.standardInput = input
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Int32, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let w = input.fileHandleForWriting
+                    var sent: Int64 = 0
+                    var fed = true
+                    var lastTick = Date.distantPast
+                    for f in inputs {
+                        let ok: Bool = autoreleasepool {
+                            guard p.isRunning, let d = try? Data(contentsOf: f, options: .alwaysMapped) else { return false }
+                            do { try w.write(contentsOf: d) } catch { return false }
+                            sent += Int64(d.count)
+                            return true
+                        }
+                        if !ok { fed = false; break }
+                        if Date().timeIntervalSince(lastTick) > 0.5 {
+                            lastTick = Date()
+                            progress(min(0.99, Double(sent) / Double(total)), "Converting to MP4…")
+                        }
+                    }
+                    try? w.close()               // end of input: ffmpeg finishes the file
+                    p.waitUntilExit()
+                    let code = p.terminationStatus
+                    cont.resume(returning: fed ? code : (code == 0 ? 1 : code))
+                }
+            }
+        } onCancel: {
+            if p.isRunning { p.terminate() }
+        }
+    }
+
     private static func fetchData(_ session: URLSession, _ url: URL, _ headers: [String: String], quiet: Bool = false) async throws -> Data {
         var req = URLRequest(url: url)
         headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
@@ -562,39 +623,42 @@ extension Downloaders {
             ticker.cancel()
             try Task.checkCancellation()
 
-            // 4. Join the parts, then convert to MP4.
-            progress(-1, "Joining parts…")
+            // 4. Join the parts and convert to MP4 in one go. The parts are streamed into ffmpeg, so no joined
+            //    copy of the whole video is written first (that needed about 3x the video's size on disk; this
+            //    needs 2x). The parts are deleted only once the MP4 is complete, so a retry can still use them.
             let isFMP4 = playlist.mapURL != nil
-            let joined = dir.appendingPathComponent(isFMP4 ? "all.mp4" : "all.ts")
-            fm.createFile(atPath: joined.path, contents: nil)
-            let out = try FileHandle(forWritingTo: joined)
-            do {
-                // Mapped and released part by part: joining a 2 GB video must not need 2 GB of memory.
-                if isFMP4 { try autoreleasepool { try out.write(contentsOf: try Data(contentsOf: initFile, options: .alwaysMapped)) } }
-                for s in playlist.segments {
-                    try Task.checkCancellation()
-                    try autoreleasepool { try out.write(contentsOf: try Data(contentsOf: partFile(s), options: .alwaysMapped)) }
-                }
-                try out.close()
-            } catch {
-                try? out.close()
-                throw error
-            }
-
+            let inputs: [URL] = (isFMP4 ? [initFile] : []) + playlist.segments.map { partFile($0) }
             let name = Naming.base(job)
             let finalURL: URL
             if let ff = Tools.find("ffmpeg") {
                 progress(-1, "Converting to MP4…")
                 let target = uniqueURL(outDir(job).appendingPathComponent(name + ".mp4"))
-                let status = try await Tools.run(ff, ["-y", "-i", joined.path, "-c", "copy", target.path]) { _ in }
+                var status = try await Self.ffmpegFromParts(ff, inputs, to: target, progress: progress)
+                try Task.checkCancellation()
                 if status != 0 {
+                    // Some files need ffmpeg to see the whole joined file at once: do it the long way.
                     try? fm.removeItem(at: target)
-                    throw DLError.msg("ffmpeg could not convert the video (code \(status)). The downloaded parts are kept; press retry.")
+                    AppLog.write("   streaming the parts into ffmpeg failed (code \(status)); joining them first")
+                    progress(-1, "Joining parts…")
+                    let joined = dir.appendingPathComponent(isFMP4 ? "all.mp4" : "all.ts")
+                    try Self.concat(inputs, to: joined)
+                    progress(-1, "Converting to MP4…")
+                    status = try await Tools.run(ff, ["-y", "-i", joined.path, "-c", "copy", target.path]) { _ in }
+                    try? fm.removeItem(at: joined)   // the parts are still there for a retry
+                    if status != 0 {
+                        try? fm.removeItem(at: target)
+                        throw DLError.msg("ffmpeg could not convert the video (code \(status)). The downloaded parts are kept; press retry.")
+                    }
                 }
                 finalURL = target
             } else {
+                // No ffmpeg: the joined parts are the video. Written straight to its final place.
+                progress(-1, "Joining parts…")
                 let target = uniqueURL(outDir(job).appendingPathComponent(name + (isFMP4 ? ".mp4" : ".ts")))
-                try fm.moveItem(at: joined, to: target)
+                do { try Self.concat(inputs, to: target) } catch {
+                    try? fm.removeItem(at: target)
+                    throw error
+                }
                 finalURL = target
             }
             try? fm.removeItem(at: dir)
