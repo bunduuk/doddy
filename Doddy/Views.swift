@@ -105,13 +105,22 @@ struct ContentView: View {
                 .help(selecting ? "Stop selecting" : "Select downloads to remove together")
                 .disabled(manager.items.isEmpty)
                 Menu {
-                    Button("Clear finished") { manager.clearFinished() }
-                        .disabled(count(.done) + count(.failed) == 0)
-                    Button("Clear missing files…") { confirmClearMissing() }
+                    Button("Clear completed") { manager.clear(.completed) }
+                        .disabled(manager.clearMatches(.completed).isEmpty)
+                    Button("Clear failed and cancelled") { manager.clear(.failed) }
+                        .disabled(manager.clearMatches(.failed).isEmpty)
+                    Button("Clear entries with missing files…") { confirmClearMissing() }
                         .disabled(manager.missingItems.isEmpty)
-                    Button("Clear list") { confirmClearAll(deleteFiles: false) }
+                    Menu("Clear finished older than") {
+                        Button("1 day") { manager.clear(.olderThan(days: 1)) }
+                        Button("7 days") { manager.clear(.olderThan(days: 7)) }
+                        Button("30 days") { manager.clear(.olderThan(days: 30)) }
+                    }
                     Divider()
-                    Button("Clear list and trash files…") { confirmClearAll(deleteFiles: true) }
+                    Button("Clear completed and trash files…") { confirmClear(.completed, trash: true) }
+                        .disabled(manager.clearMatches(.completed).isEmpty)
+                    Button("Clear whole list…") { confirmClearAll(deleteFiles: false) }
+                    Button("Clear whole list and trash files…") { confirmClearAll(deleteFiles: true) }
                 } label: { Label("Clear", systemImage: "trash") }
                 .disabled(manager.items.isEmpty)
             }
@@ -174,6 +183,17 @@ struct ContentView: View {
             manager.remove(ids: ids, trashFiles: trash)
             selected = []
         }
+    }
+
+    private func confirmClear(_ kind: DownloadManager.ClearKind, trash: Bool) {
+        let n = manager.clearMatches(kind).count
+        guard n > 0 else { return }
+        let a = NSAlert()
+        a.messageText = trash ? "Remove \(n) completed and trash their files?" : "Remove \(n) from the list?"
+        a.informativeText = trash ? "The files go to the Trash. You can restore them from there." : "Your files stay where they are."
+        a.addButton(withTitle: trash ? "Move to Trash" : "Remove")
+        a.addButton(withTitle: "Cancel")
+        if a.runModal() == .alertFirstButtonReturn { manager.clear(kind, trashFiles: trash) }
     }
 
     private func confirmClearMissing() {

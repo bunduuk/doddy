@@ -293,6 +293,32 @@ final class DownloadManager: ObservableObject {
         items.removeAll { $0.state == .done || $0.state == .cancelled || $0.state == .failed }
     }
 
+    /// Which entries a "Clear…" menu item takes off the list.
+    enum ClearKind {
+        case completed                  // finished downloads
+        case failed                     // failed and cancelled ones
+        case olderThan(days: Int)       // finished, failed or cancelled more than this many days ago
+    }
+
+    func clearMatches(_ kind: ClearKind) -> [DownloadItem] {
+        switch kind {
+        case .completed: return items.filter { $0.state == .done }
+        case .failed: return items.filter { $0.state == .failed || $0.state == .cancelled }
+        case .olderThan(let days):
+            let cutoff = Date().addingTimeInterval(-Double(days) * 86_400)
+            return items.filter {
+                ($0.state == .done || $0.state == .failed || $0.state == .cancelled) && ($0.finishedAt ?? $0.addedAt) < cutoff
+            }
+        }
+    }
+
+    /// Takes the matching entries off the list; optionally moves their finished files to the Trash.
+    func clear(_ kind: ClearKind, trashFiles: Bool = false) {
+        let ids = Set(clearMatches(kind).map(\.id))
+        guard !ids.isEmpty else { return }
+        remove(ids: ids, trashFiles: trashFiles)
+    }
+
     // MARK: Files that are gone
 
     /// True when a finished download's file is no longer where Doddy saved it. Answered from a cache, so drawing
