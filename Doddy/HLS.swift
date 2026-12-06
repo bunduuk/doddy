@@ -452,8 +452,18 @@ extension Downloaders {
 
             // Some servers answer only the browser. If the first part is refused, Chrome fetches them.
             var browserMode = false
+            /// The test request already fetched the first part: keep it instead of downloading it twice.
+            func keepFirst(_ fetched: Data) throws {
+                guard let first = todo.first else { return }
+                var data = fetched
+                if let k = first.keyURL.flatMap({ keys[$0] }), let iv = first.iv { data = try aesDecrypt(data, key: k, iv: iv) }
+                try data.write(to: partFile(first), options: .atomic)
+                counter.add(bytes: Int64(fetched.count))
+                counter.finishOne()
+                todo.removeFirst()
+            }
             if let first = todo.first {
-                do { _ = try await fetchData(session, first.url, headers) }
+                do { try keepFirst(try await fetchData(session, first.url, headers)) }
                 catch is CancellationError { throw CancellationError() }
                 catch {
                     let m = error.localizedDescription
@@ -467,7 +477,7 @@ extension Downloaders {
             if browserMode, let first = todo.first {
                 for (n, v) in headerVariants(headers, for: first.url).enumerated() {
                     do {
-                        _ = try await fetchData(session, first.url, v, quiet: true)
+                        try keepFirst(try await fetchData(session, first.url, v, quiet: true))
                         headers = v
                         browserMode = false
                         AppLog.write("   the server accepts the app with header style \(n + 1)")
@@ -504,23 +514,26 @@ extension Downloaders {
                 while !pending.isEmpty {
                     try Task.checkCancellation()
                     var got = false
-                    for i in Array(pending) {
+                    if let bad = FileIO.arrived(in: partsDir, ext: "fail").intersection(pending).first {
+                        let fail = partsDir.appendingPathComponent("\(bad).fail")
+                        let why = (try? String(contentsOf: fail, encoding: .utf8)) ?? ""
+                        throw DLError.msg("Chrome could not fetch a video part (\(why))")
+                    }
+                    for i in FileIO.arrived(in: partsDir, ext: "raw").intersection(pending) {
+                        guard let s = byIndex[i] else { continue }
                         let raw = partsDir.appendingPathComponent("\(i).raw")
-                        let fail = partsDir.appendingPathComponent("\(i).fail")
-                        if fm.fileExists(atPath: raw.path), let s = byIndex[i] {
+                        let size: Int64 = try autoreleasepool {   // one part in memory at a time
                             var data = try Data(contentsOf: raw)
                             let size = Int64(data.count)
                             if let k = s.keyURL.flatMap({ keys[$0] }), let iv = s.iv { data = try aesDecrypt(data, key: k, iv: iv) }
                             try data.write(to: partFile(s), options: .atomic)
-                            try? fm.removeItem(at: raw)
-                            counter.add(bytes: size)
-                            counter.finishOne()
-                            pending.remove(i)
-                            got = true
-                        } else if fm.fileExists(atPath: fail.path) {
-                            let why = (try? String(contentsOf: fail, encoding: .utf8)) ?? ""
-                            throw DLError.msg("Chrome could not fetch a video part (\(why))")
+                            return size
                         }
+                        try? fm.removeItem(at: raw)
+                        counter.add(bytes: size)
+                        counter.finishOne()
+                        pending.remove(i)
+                        got = true
                     }
                     if got { lastGot = Date() }
                     else if Date().timeIntervalSince(lastGot) > 90 {

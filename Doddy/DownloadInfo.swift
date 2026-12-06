@@ -97,8 +97,9 @@ struct DownloadInfo: View {
         let dateFmt = DateFormatter(); dateFmt.dateStyle = .medium; dateFmt.timeStyle = .medium
         var out: [Fact] = []
         let file = item.outputURL
-        let exists = file.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-        let onDisk = exists ? Self.size(of: file!) : 0
+        let existing = file.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+        let exists = existing != nil
+        let onDisk = existing.map { Self.size(of: $0) } ?? 0
         let saved = onDisk > 0 ? onDisk : item.savedBytes
         let expected = item.expectedBytes > 0 ? item.expectedBytes : (item.job.sizeHint ?? 0)
         if item.state == .done {

@@ -73,6 +73,8 @@ enum Installer {
     static func prepareExtensionFolder() -> URL? {
         let fm = FileManager.default
         guard let src = Bundle.main.resourceURL?.appendingPathComponent("extension") else { return nil }
+        // Already this version's files: leave the folder alone (no copy, and Chrome sees no change).
+        if fm.contentsEqual(atPath: src.path, andPath: Paths.extensionDir.path) { return Paths.extensionDir }
         try? fm.removeItem(at: Paths.extensionDir)
         do { try fm.copyItem(at: src, to: Paths.extensionDir) } catch { return nil }
         return Paths.extensionDir

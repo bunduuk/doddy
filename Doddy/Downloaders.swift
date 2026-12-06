@@ -21,6 +21,38 @@ final class ResumeBox: @unchecked Sendable {
     }
 }
 
+/// Small file helpers shared by the downloaders.
+enum FileIO {
+    /// Writes all of `data` at `offset`, however many calls that takes (a write may stop short, or be interrupted).
+    static func pwriteAll(_ fd: Int32, _ data: Data, at offset: Int64) throws {
+        var at = off_t(offset)
+        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard var p = raw.baseAddress else { return }
+            var left = raw.count
+            while left > 0 {
+                let n = pwrite(fd, p, left, at)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw DLError.msg(errno == ENOSPC ? "The disk is full." : "Could not write the file (\(String(cString: strerror(errno)))).")
+                }
+                left -= n; at += off_t(n); p += n
+            }
+        }
+    }
+
+    /// The numbers of the pieces waiting in a folder as "<n>.<ext>", read with one directory listing
+    /// (checking thousands of names one by one, four times a second, kept the disk busy).
+    static func arrived(in dir: URL, ext: String) -> Set<Int> {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        let suffix = "." + ext
+        var out = Set<Int>()
+        for n in names where n.hasSuffix(suffix) {
+            if let i = Int(n.dropLast(suffix.count)) { out.insert(i) }
+        }
+        return out
+    }
+}
+
 final class RangedDownloader: NSObject, URLSessionDataDelegate {
     private let url: URL
     private let headers: [String: String]
@@ -70,19 +102,7 @@ final class RangedDownloader: NSObject, URLSessionDataDelegate {
     /// Writes what a connection holds in memory to its place in the file. Call with the lock held.
     private func flush(_ id: Int) throws {
         guard let data = buffers[id], !data.isEmpty, let fd = handle?.fileDescriptor else { return }
-        var at = off_t(onDisk(id))
-        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            guard var p = raw.baseAddress else { return }
-            var left = raw.count
-            while left > 0 {
-                let n = pwrite(fd, p, left, at)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    throw DLError.msg(errno == ENOSPC ? "The disk is full." : "Could not write the file (\(String(cString: strerror(errno)))).")
-                }
-                left -= n; at += off_t(n); p += n
-            }
-        }
+        try FileIO.pwriteAll(fd, data, at: onDisk(id))
         buffers[id] = nil
     }
 
@@ -547,20 +567,18 @@ enum Downloaders {
             while !pending.isEmpty {
                 try Task.checkCancellation()
                 var got = false
-                for i in Array(pending) {
+                for i in FileIO.arrived(in: partsDir, ext: "raw").intersection(pending) {
                     let raw = partsDir.appendingPathComponent("\(i).raw")
-                    if fm.fileExists(atPath: raw.path) {
-                        let n: Int = try autoreleasepool {
-                            let data = try Data(contentsOf: raw, options: .alwaysMapped)
-                            try fh.seek(toOffset: UInt64(Int64(i) * chunk))
-                            try fh.write(contentsOf: data)
-                            return data.count
-                        }
-                        try? fm.removeItem(at: raw)
-                        written += Int64(n)
-                        pending.remove(i)
-                        got = true
+                    let n: Int = try autoreleasepool {
+                        let data = try Data(contentsOf: raw, options: .alwaysMapped)
+                        try fh.seek(toOffset: UInt64(Int64(i) * chunk))
+                        try fh.write(contentsOf: data)
+                        return data.count
                     }
+                    try? fm.removeItem(at: raw)
+                    written += Int64(n)
+                    pending.remove(i)
+                    got = true
                 }
                 if let why = failure() { throw DLError.msg(why) }
                 if got { lastGot = Date() }

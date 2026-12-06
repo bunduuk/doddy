@@ -66,10 +66,12 @@ final class DownloadManager: ObservableObject {
     func pollQueue() {
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: Paths.queue, includingPropertiesForKeys: nil) else { return }
+        guard files.contains(where: { $0.pathExtension == "json" }) else { return }
+        let decoder = JSONDecoder()
         for f in files where f.pathExtension == "json" {
-            if let data = try? Data(contentsOf: f),
-               let job = try? JSONDecoder().decode(Job.self, from: data) {
-                add(job)
+            if let data = try? Data(contentsOf: f) {
+                do { add(try decoder.decode(Job.self, from: data)) }
+                catch { AppLog.write("a download from the browser could not be read: \(error)") }
             }
             try? FileManager.default.removeItem(at: f)
         }

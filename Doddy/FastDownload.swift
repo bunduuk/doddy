@@ -18,16 +18,16 @@ enum FastDownload {
         var value: Int64 { lock.lock(); defer { lock.unlock() }; return n }
     }
 
-    /// Hands out chunk numbers to the workers, one at a time.
+    /// Hands out (stream, chunk) pairs to the workers, one at a time, across all streams: when the video's last
+    /// pieces are being fetched, the free connections already work on the audio instead of waiting.
     actor Dispenser {
         private var next = 0
-        private let count: Int
-        init(count: Int) { self.count = count }
-        func take() -> Int? {
-            guard next < count else { return nil }
-            let i = next
-            next += 1
-            return i
+        private let work: [(stream: Int, chunk: Int)]
+        init(work: [(stream: Int, chunk: Int)]) { self.work = work }
+        func take() -> (stream: Int, chunk: Int)? {
+            guard next < work.count else { return nil }
+            defer { next += 1 }
+            return work[next]
         }
     }
 
@@ -74,17 +74,23 @@ enum FastDownload {
         return n
     }
 
-    /// Downloads one stream in 10 MB pieces over 8 connections.
-    static func fetch(_ s: Stream, to dest: URL, tally: Tally) async throws {
+    /// Downloads all streams in 10 MB pieces over 8 connections shared between them.
+    static func fetch(_ streams: [Stream], to dests: [URL], tally: Tally) async throws {
         let chunk: Int64 = 10_485_760
         let workers = 8
-        FileManager.default.createFile(atPath: dest.path, contents: nil)
-        let fh = try FileHandle(forWritingTo: dest)
-        defer { try? fh.close() }
-        try fh.truncate(atOffset: UInt64(s.size))
-        let fd = fh.fileDescriptor
-        let count = Int((s.size + chunk - 1) / chunk)
-        let queue = Dispenser(count: count)
+        var handles: [FileHandle] = []
+        defer { handles.forEach { try? $0.close() } }
+        var work: [(stream: Int, chunk: Int)] = []
+        for (n, s) in streams.enumerated() {
+            FileManager.default.createFile(atPath: dests[n].path, contents: nil)
+            let fh = try FileHandle(forWritingTo: dests[n])
+            handles.append(fh)
+            try fh.truncate(atOffset: UInt64(s.size))
+            let count = Int((s.size + chunk - 1) / chunk)
+            work += (0..<count).map { (stream: n, chunk: $0) }
+        }
+        let fds = handles.map(\.fileDescriptor)
+        let queue = Dispenser(work: work)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpMaximumConnectionsPerHost = workers
         cfg.timeoutIntervalForRequest = 45
@@ -92,10 +98,11 @@ enum FastDownload {
         defer { session.invalidateAndCancel() }
 
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for _ in 0..<min(workers, count) {
+            for _ in 0..<min(workers, work.count) {
                 group.addTask {
-                    while let i = await queue.take() {
-                        let start = Int64(i) * chunk
+                    while let job = await queue.take() {
+                        let s = streams[job.stream]
+                        let start = Int64(job.chunk) * chunk
                         let end = min(s.size - 1, start + chunk - 1)
                         var attempt = 0
                         while true {
@@ -108,15 +115,14 @@ enum FastDownload {
                                 guard code == 206, Int64(data.count) == end - start + 1 else {
                                     throw DLError.msg("HTTP \(code)")
                                 }
-                                let wrote = data.withUnsafeBytes { pwrite(fd, $0.baseAddress, data.count, off_t(start)) }
-                                guard wrote == data.count else { throw DLError.msg("Could not write the file") }
+                                try FileIO.pwriteAll(fds[job.stream], data, at: start)
                                 tally.add(Int64(data.count))
                                 break
                             } catch {
                                 if Task.isCancelled { throw CancellationError() }
                                 attempt += 1
                                 let t = error.localizedDescription
-                                if attempt >= 3 || t.contains("HTTP 403") || t.contains("HTTP 410") { throw error }
+                                if attempt >= 3 || t.contains("HTTP 403") || t.contains("HTTP 410") || t.contains("disk is full") { throw error }
                                 try await Task.sleep(nanoseconds: 700_000_000)
                             }
                         }
@@ -132,8 +138,15 @@ enum FastDownload {
         progress(-1, "Preparing fast download…")
         guard let found = try await streams(yt: yt, target: target, options: options) else { return nil }
         var list = found.streams
+        // Both sizes at once: one round trip instead of two.
+        let sizes = await withTaskGroup(of: (Int, Int64?).self) { group -> [Int: Int64?] in
+            for (i, st) in list.enumerated() { group.addTask { (i, await probeSize(st)) } }
+            var out: [Int: Int64?] = [:]
+            for await (i, n) in group { out[i] = n }
+            return out
+        }
         for i in list.indices {
-            guard let n = await probeSize(list[i]), n > 1_000_000 else { return nil }
+            guard let n = sizes[i] ?? nil, n > 1_000_000 else { return nil }
             list[i].size = n
         }
         let total = max(list.reduce(Int64(0)) { $0 + $1.size }, 1)
@@ -151,13 +164,9 @@ enum FastDownload {
         }
         defer { ticker.cancel() }
 
-        var files: [URL] = []
+        let files: [URL] = list.enumerated().map { tmpDir.appendingPathComponent("fast\($0.offset).\($0.element.ext)") }
         do {
-            for (i, s) in list.enumerated() {
-                let f = tmpDir.appendingPathComponent("fast\(i).\(s.ext)")
-                files.append(f)
-                try await fetch(s, to: f, tally: tally)
-            }
+            try await fetch(list, to: files, tally: tally)
         } catch is CancellationError {
             files.forEach { try? FileManager.default.removeItem(at: $0) }
             throw CancellationError()

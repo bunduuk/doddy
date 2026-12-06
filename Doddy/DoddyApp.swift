@@ -19,8 +19,11 @@ struct DoddyApp: App {
             other.activate(options: [.activateAllWindows])
             exit(0)
         }
-        Installer.registerHost()
-        Installer.prepareExtensionFolder()   // the folder Chrome loads from always holds this version's extension
+        // File work that the window does not need to wait for.
+        DispatchQueue.global(qos: .utility).async {
+            _ = Installer.registerHost()
+            _ = Installer.prepareExtensionFolder()   // the folder Chrome loads from always holds this version's extension
+        }
         Notifier.requestPermission()
         UpdateChecker.startAutomaticChecks()
         DispatchQueue.main.async {
@@ -53,7 +56,17 @@ struct DoddyApp: App {
 
 /// The menu bar ignores SwiftUI font sizes on symbols, so the icon is drawn at a fixed size here.
 enum MenuBarIcon {
+    private static var cache: [Bool: NSImage] = [:]
+
+    /// Drawn once per state: the menu bar label is rebuilt every time a download changes.
     static func image(active: Bool) -> NSImage {
+        if let hit = cache[active] { return hit }
+        let img = draw(active: active)
+        cache[active] = img
+        return img
+    }
+
+    private static func draw(active: Bool) -> NSImage {
         let name = active ? "arrow.down.circle.fill" : "arrow.down.circle"
         let config = NSImage.SymbolConfiguration(pointSize: 17.5, weight: .regular)
         let base = NSImage(systemSymbolName: name, accessibilityDescription: "Doddy")?.withSymbolConfiguration(config)

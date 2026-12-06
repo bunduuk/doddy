@@ -32,7 +32,9 @@ extension DownloadManager {
         guard pb.changeCount != lastClipboardCount else { return }
         lastClipboardCount = pb.changeCount
         guard UserDefaults.standard.bool(forKey: "watchClipboard") else { return }
-        guard let raw = pb.string(forType: .string), let job = jobForLink(raw, anySite: false) else { return }
+        // A link is short: skip big copied text (a document, a log) without parsing it.
+        guard let raw = pb.string(forType: .string), raw.utf8.count <= 4096,
+              let job = jobForLink(raw, anySite: false) else { return }
         if items.contains(where: { $0.job.url == job.url || $0.job.pageUrl == job.url }) { return }
         Notifier.post("Link copied", URL(string: job.url)?.host ?? "")
         add(job)
