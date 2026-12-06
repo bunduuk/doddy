@@ -54,7 +54,7 @@ enum Sounds {
         NSSound(named: "Glass")?.play()
     }
     static func failed() {
-        guard UserDefaults.standard.object(forKey: "finishSound") as? Bool ?? true else { return }
+        guard UserDefaults.standard.object(forKey: "failSound") as? Bool ?? true else { return }
         NSSound(named: "Basso")?.play()
     }
 }

@@ -224,7 +224,7 @@ private struct SiteRuleEditor: View {
 enum SettingsBackup {
     static let keys = ["askBeforeDownload", "saveDir", "showProgressWindow", "maxParallel", "speedLimitKB",
                        "scheduleEnabled", "scheduleMinutes", "afterQueue", "nameTemplate", "subtitlesOn",
-                       "subtitleLangs", "translateSubs", "cleanNames", "finishSound", "chromeCookies",
+                       "subtitleLangs", "translateSubs", "cleanNames", "finishSound", "failSound", "showNotifications", "chromeCookies",
                        "updateRepo", "updateAuto", "watchClipboard", "launchAtLogin", "sortFolders", "convertAfter",
                        "convertDeleteOriginal", "siteRules", "autoRetry", "fastYouTube", "rememberAddresses"]
 

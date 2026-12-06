@@ -84,8 +84,7 @@ final class DownloadManager: ObservableObject {
     }
 
     private func sourceKey(_ j: Job) -> String {
-        let u = (j.sourceUrl ?? j.pageUrl ?? j.url).components(separatedBy: "?").first ?? ""
-        return "\(u)|\(j.formatHeight ?? 0)|\(j.audioOnly == true)"
+        "\(Checks.addressKey(j.sourceUrl ?? j.pageUrl ?? j.url))|\(j.formatHeight ?? 0)|\(j.audioOnly == true)"
     }
 
     /// Warns when the same video is already in the list.
@@ -279,6 +278,38 @@ final class DownloadManager: ObservableObject {
     func clearFinished() {
         for i in items where i.state == .cancelled || i.state == .failed { i.resume.discard() }   // their unfinished pieces
         items.removeAll { $0.state == .done || $0.state == .cancelled || $0.state == .failed }
+    }
+
+    // MARK: Files that are gone
+
+    /// True when a finished download's file is no longer where Doddy saved it.
+    func fileIsMissing(_ item: DownloadItem) -> Bool {
+        guard item.state == .done, let u = item.outputURL else { return false }
+        return !FileManager.default.fileExists(atPath: u.path)
+    }
+
+    /// Finished downloads whose file was deleted or moved away.
+    var missingItems: [DownloadItem] { items.filter { fileIsMissing($0) } }
+
+    /// Takes those entries off the list. Nothing on disk is touched (the files are already gone).
+    func clearMissing() {
+        let gone = Set(missingItems.map(\.id))
+        guard !gone.isEmpty else { return }
+        items.removeAll { gone.contains($0.id) }
+        pump()
+    }
+
+    /// Removes the chosen entries; optionally moves their finished files to the Trash.
+    func remove(ids: Set<UUID>, trashFiles: Bool) {
+        for item in items where ids.contains(item.id) {
+            item.wantsPause = false
+            item.task?.cancel()
+            item.resume.discard()
+            item.waiting = false
+            if trashFiles { trashFile(of: item) }
+        }
+        items.removeAll { ids.contains($0.id) }
+        pump()
     }
 
     func reveal(_ item: DownloadItem) {

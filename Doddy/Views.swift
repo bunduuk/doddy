@@ -13,6 +13,8 @@ struct ContentView: View {
     @State private var query = ""
     @AppStorage("onboardingDone") private var onboardingDone = false
     @State private var showTour = false
+    @State private var selecting = false
+    @State private var selected: Set<UUID> = []
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private func count(_ p: Page) -> Int { base(p).count }
@@ -92,9 +94,16 @@ struct ContentView: View {
                 Button { manager.askForLink() } label: { Label("Add link", systemImage: "link.badge.plus") }
                     .help("Paste a link, or drop one here")
                 Button { NSWorkspace.shared.open(Paths.downloads) } label: { Label("Open folder", systemImage: "folder") }
+                Button { toggleSelecting() } label: {
+                    Label(selecting ? "Done" : "Select", systemImage: selecting ? "checkmark.circle.fill" : "checkmark.circle")
+                }
+                .help(selecting ? "Stop selecting" : "Select downloads to remove together")
+                .disabled(manager.items.isEmpty)
                 Menu {
                     Button("Clear finished") { manager.clearFinished() }
                         .disabled(count(.done) + count(.failed) == 0)
+                    Button("Clear missing files…") { confirmClearMissing() }
+                        .disabled(manager.missingItems.isEmpty)
                     Button("Clear list") { confirmClearAll(deleteFiles: false) }
                     Divider()
                     Button("Clear list and trash files…") { confirmClearAll(deleteFiles: true) }
@@ -117,6 +126,62 @@ struct ContentView: View {
                 .background(Circle().fill(LinearGradient(colors: [color, color.opacity(0.65)],
                                                          startPoint: .topLeading, endPoint: .bottomTrailing)))
         }
+    }
+
+    private func toggleSelecting() {
+        selecting.toggle()
+        selected = []
+    }
+
+    private var selectionBar: some View {
+        let visible = Set(filtered(page).map(\.id))
+        let chosen = selected.intersection(visible)
+        return HStack(spacing: 10) {
+            Text(chosen.isEmpty ? "Nothing selected" : "\(chosen.count) selected")
+                .font(.callout.weight(.medium))
+            Spacer()
+            Button(chosen.count == visible.count ? "Select none" : "Select all") {
+                selected = chosen.count == visible.count ? [] : visible
+            }.glassButton()
+            Button("Remove") { confirmRemove(chosen, trash: false) }.glassButton()
+                .disabled(chosen.isEmpty)
+            Button("Remove and trash files") { confirmRemove(chosen, trash: true) }.glassButton(tint: Theme.red)
+                .disabled(chosen.isEmpty)
+            Button("Done") { toggleSelecting() }.glassButton(prominent: true)
+        }
+        .padding(12)
+        .glassCard(radius: 16)
+        .padding(.horizontal, 16).padding(.bottom, 12)
+    }
+
+    private func confirmRemove(_ ids: Set<UUID>, trash: Bool) {
+        guard !ids.isEmpty else { return }
+        let a = NSAlert()
+        a.messageText = trash ? "Remove \(ids.count) and trash their files?" : "Remove \(ids.count) from the list?"
+        var info = trash ? "Finished files go to the Trash. You can restore them from there. " : "Your files stay where they are. "
+        if manager.items.contains(where: { ids.contains($0.id) && ($0.state == .running || $0.state == .queued) }) {
+            info += "Active downloads will be cancelled."
+        }
+        a.informativeText = info
+        a.addButton(withTitle: trash ? "Move to Trash" : "Remove")
+        a.addButton(withTitle: "Cancel")
+        if a.runModal() == .alertFirstButtonReturn {
+            manager.remove(ids: ids, trashFiles: trash)
+            selected = []
+        }
+    }
+
+    private func confirmClearMissing() {
+        let gone = manager.missingItems
+        guard !gone.isEmpty else { return }
+        let a = NSAlert()
+        a.messageText = gone.count == 1 ? "1 file is missing" : "\(gone.count) files are missing"
+        let names = gone.prefix(5).map { "\u{2022} " + ($0.outputURL?.lastPathComponent ?? $0.title) }.joined(separator: "\n")
+        let more = gone.count > 5 ? "\n\u{2026} and \(gone.count - 5) more" : ""
+        a.informativeText = "These finished downloads are no longer in the folder where Doddy saved them:\n\n\(names)\(more)\n\nTake them off Doddy's list? Nothing is deleted from your Mac."
+        a.addButton(withTitle: "Clear from list")
+        a.addButton(withTitle: "Keep them")
+        if a.runModal() == .alertFirstButtonReturn { manager.clearMissing() }
     }
 
     private func confirmClearAll(deleteFiles: Bool) {
@@ -167,22 +232,37 @@ struct ContentView: View {
         } else {
             ScrollView {
                 LazyVStack(spacing: 10) {
-                    ForEach(filtered(page)) { item in DownloadRow(item: item) }
+                    ForEach(filtered(page)) { item in
+                        DownloadRow(item: item, selecting: selecting, selected: selected.contains(item.id)) {
+                            if selected.contains(item.id) { selected.remove(item.id) } else { selected.insert(item.id) }
+                        }
+                    }
                 }
                 .padding(16)
             }
+            .safeAreaInset(edge: .bottom) { if selecting { selectionBar } }
         }
     }
 }
 
 struct DownloadRow: View {
     @ObservedObject var item: DownloadItem
+    var selecting = false
+    var selected = false
+    var toggle: () -> Void = {}
     @EnvironmentObject var manager: DownloadManager
     @State private var showInfo = false
 
+    private var missing: Bool { manager.fileIsMissing(item) }
+
     var body: some View {
         HStack(spacing: 12) {
-            if item.state == .done, let u = item.outputURL, !(u.hasDirectoryPath) {
+            if selecting {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 20))
+                    .foregroundStyle(selected ? Theme.blue : Color.secondary)
+            }
+            if item.state == .done, !missing, let u = item.outputURL, !(u.hasDirectoryPath) {
                 Thumb(url: u)
             } else {
                 ZStack {
@@ -202,7 +282,7 @@ struct DownloadRow: View {
                 }
                 Text(subtitle)
                     .font(.caption)
-                    .foregroundStyle(item.state == .failed ? Theme.red : Color.secondary)
+                    .foregroundStyle(item.state == .failed ? Theme.red : (missing ? Theme.orange : Color.secondary))
                     .lineLimit(8)
                     .textSelection(.enabled)
             }
@@ -234,8 +314,15 @@ struct DownloadRow: View {
                     Button { manager.cancel(item) } label: { Image(systemName: "xmark.circle") }
                         .help("Cancel")
                 case .done:
-                    Button { manager.reveal(item) } label: { Image(systemName: "magnifyingglass.circle") }
-                        .help("Show in Finder")
+                    if missing {
+                        if item.job.addressForgotten != true {
+                            Button { manager.downloadAgain(item) } label: { Image(systemName: "arrow.clockwise.circle") }
+                                .help("The file is gone. Download it again")
+                        }
+                    } else {
+                        Button { manager.reveal(item) } label: { Image(systemName: "magnifyingglass.circle") }
+                            .help("Show in Finder")
+                    }
                 case .failed, .cancelled:
                     Button { manager.start(item) } label: { Image(systemName: "arrow.clockwise.circle") }
                         .help("Retry")
@@ -263,6 +350,13 @@ struct DownloadRow: View {
         }
         .padding(12)
         .glassCard(radius: 16, tint: item.state == .failed ? Theme.red : nil)
+        .overlay {
+            if selecting {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(selected ? Theme.blue : Color.clear, lineWidth: 2)
+                Color.clear.contentShape(Rectangle()).onTapGesture { toggle() }
+            }
+        }
         .contextMenu { rowMenu }
     }
 
@@ -280,7 +374,7 @@ struct DownloadRow: View {
             Divider()
             Button("Download again") { manager.downloadAgain(item) }
         }
-        if item.state == .done {
+        if item.state == .done, !missing {
             Divider()
             Button("Show in Finder") { manager.reveal(item) }
         }
@@ -295,7 +389,9 @@ struct DownloadRow: View {
         case .paused:
             if !item.detail.isEmpty { return item.detail }
             return item.progress >= 0 ? "Paused at \(Int(item.progress * 100))%" : "Paused"
-        case .done: return item.outputURL?.lastPathComponent ?? "Finished"
+        case .done:
+            let name = item.outputURL?.lastPathComponent ?? "Finished"
+            return missing ? "File missing: \(name) is no longer in its folder" : name
         case .queued:
             if !item.detail.isEmpty { return item.detail }
             if item.waiting, manager.isHeld, let h = manager.holdUntil {
@@ -460,6 +556,8 @@ struct SetupView: View {
     @AppStorage("cleanNames") private var cleanNames = false
     @AppStorage("rememberAddresses") private var rememberAddresses = true
     @AppStorage("finishSound") private var finishSound = true
+    @AppStorage("failSound") private var failSound = true
+    @AppStorage("showNotifications") private var showNotifications = true
     @AppStorage("autoRetry") private var autoRetry = 2
     @AppStorage("chromeCookies") private var chromeCookies = false
     @AppStorage("fastYouTube") private var fastYouTube = true
@@ -659,10 +757,15 @@ struct SetupView: View {
                 Divider()
                 pick("When the queue ends", $afterQueue, [("Do nothing", "none"), ("Quit Doddy", "quit"), ("Sleep the Mac", "sleep")])
             }
-            section("If something goes wrong", "arrow.triangle.2.circlepath", Theme.pink, subtitle: "Retries and sound") {
-                pick("Retry failures", $autoRetry, [("Never", 0), ("Once", 1), ("Up to 2 times", 2), ("Up to 4 times", 4)])
+            section("Sounds and alerts", "bell.fill", Theme.yellow, subtitle: "Quiet mode") {
+                flag("Sound when a download finishes", nil, $finishSound)
                 Divider()
-                flag("Play a sound when done", nil, $finishSound)
+                flag("Sound when a download fails", nil, $failSound)
+                Divider()
+                flag("Show notifications", "The banner in the corner when a download finishes or fails.", $showNotifications)
+            }
+            section("If something goes wrong", "arrow.triangle.2.circlepath", Theme.pink, subtitle: "Retries") {
+                pick("Retry failures", $autoRetry, [("Never", 0), ("Once", 1), ("Up to 2 times", 2), ("Up to 4 times", 4)])
             }
             section("Links", "link", Theme.cyan, subtitle: "Copied links") {
                 flag("Offer to download copied links", nil, $watchClipboard)

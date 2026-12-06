@@ -93,4 +93,30 @@ enum Checks {
         let f = ByteCountFormatter(); f.countStyle = .file
         return f.string(fromByteCount: n)
     }
+
+    /// Address parts that change on every visit (signatures, expiry times); they say nothing about which file it is.
+    private static let volatileParams: Set<String> = [
+        "token", "sig", "signature", "expires", "expire", "exp", "e", "auth", "hmac", "policy", "ts", "t", "st", "se",
+        "key-pair-id", "x-amz-signature", "x-amz-date", "x-amz-expires", "x-amz-credential", "x-amz-security-token",
+        "x-amz-signedheaders", "x-goog-signature", "x-goog-date", "x-goog-expires", "x-goog-credential",
+    ]
+
+    /// What identifies "the same thing" in the duplicate warning. The query string is kept (minus the changing
+    /// parts), because many sites tell files apart only by it: download.php?id=1 and download.php?id=2 are
+    /// different torrents. A magnet link is identified by its hash.
+    static func addressKey(_ raw: String) -> String {
+        if raw.lowercased().hasPrefix("magnet:") {
+            if let c = URLComponents(string: raw),
+               let xt = c.queryItems?.first(where: { $0.name.lowercased() == "xt" })?.value, !xt.isEmpty {
+                return "magnet:" + xt.lowercased()
+            }
+            return raw
+        }
+        guard var c = URLComponents(string: raw) else { return raw }
+        c.fragment = nil
+        let keep = (c.queryItems ?? []).filter { !volatileParams.contains($0.name.lowercased()) }
+            .sorted { $0.name < $1.name }
+        c.queryItems = keep.isEmpty ? nil : keep
+        return c.string ?? raw
+    }
 }

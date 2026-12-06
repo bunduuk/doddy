@@ -380,6 +380,7 @@ enum Notifier {
     }
 
     static func post(_ title: String, _ body: String, file: URL? = nil) {
+        guard UserDefaults.standard.object(forKey: "showNotifications") as? Bool ?? true else { return }
         let c = UNMutableNotificationContent()
         c.title = title
         c.body = body
