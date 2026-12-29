@@ -137,11 +137,11 @@ enum HostMode {
     }
 
     private static func runJSON(_ yt: String, url: String, referer: String?, ua: String?,
-                                cookies: String?, timeout: Double = 20) -> (json: [String: Any]?, error: String) {
+                                cookies: String?, timeout: Double = 20, logins: Bool = true) -> (json: [String: Any]?, error: String) {
         var args = ["-J", "--no-playlist", "--no-warnings"]
         if let deno = Tools.find("deno") { args += ["--js-runtimes", "deno:\(deno)"] }
         if let ua, !ua.isEmpty { args += ["--user-agent", ua] }
-        if UserDefaults.standard.bool(forKey: "chromeCookies") { args += ["--cookies-from-browser", "chrome"] }
+        if logins, UserDefaults.standard.bool(forKey: "chromeCookies") { args += ["--cookies-from-browser", "chrome"] }
         if let r = referer, !r.isEmpty { args += ["--referer", r] }
         if let c = cookies, !c.isEmpty { args += ["--add-header", "Cookie:\(c)"] }
         args.append(url)
@@ -233,7 +233,11 @@ enum HostMode {
         for (i, s) in sources.enumerated() where !s.url.isEmpty {
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
-                let r = runJSON(yt, url: s.url, referer: s.referer, ua: s.ua, cookies: s.cookies, timeout: 20)
+                var r = runJSON(yt, url: s.url, referer: s.referer, ua: s.ua, cookies: s.cookies, timeout: 20)
+                if r.json == nil, Checks.instagramRefusedLogin(r.error) {
+                    // Public posts still work without the login.
+                    r = runJSON(yt, url: s.url, referer: s.referer, ua: s.ua, cookies: nil, timeout: 15, logins: false)
+                }
                 slots[i].json = r.json
                 slots[i].error = r.error
                 group.leave()

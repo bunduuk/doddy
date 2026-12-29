@@ -50,6 +50,24 @@ enum Checks {
         return available >= needed + margin
     }
 
+    /// Instagram answers 401 when it does not accept the browser's login, even for posts anyone can see.
+    static func instagramRefusedLogin(_ error: String) -> Bool {
+        error.contains("[Instagram") && error.contains("HTTP Error 401")
+    }
+
+    /// yt-dlp options without the browser login (cookies), or nil when there was none to remove.
+    static func withoutLogins(_ args: [String]) -> [String]? {
+        var out: [String] = []
+        var i = 0
+        while i < args.count {
+            if args[i] == "--cookies-from-browser" { i += 2; continue }
+            if args[i] == "--add-header", i + 1 < args.count, args[i + 1].hasPrefix("Cookie:") { i += 2; continue }
+            out.append(args[i])
+            i += 1
+        }
+        return out.count == args.count ? nil : out
+    }
+
     /// A pasted checksum as bare lowercase hex: spaces, "sha256:" and upper case are ignored.
     static func normalisedHash(_ s: String) -> String {
         var t = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

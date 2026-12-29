@@ -919,6 +919,7 @@ enum Downloaders {
 
         var extras: [String] = []
         var lastError = "yt-dlp failed"
+        var loginRefused = false
         for _ in 0..<4 {
             let box = Box()
             let args = base + extras + [target]
@@ -964,6 +965,14 @@ enum Downloaders {
             let err = box.errors.last ?? "yt-dlp failed (code \(status))"
             lastError = String(err.prefix(220))
 
+            if Checks.instagramRefusedLogin(err), let cleaned = Checks.withoutLogins(base) {
+                // Public posts still work without the login.
+                base = cleaned
+                loginRefused = true
+                AppLog.write("Instagram refused the login, trying without it")
+                progress(-1, "Retrying without logins…")
+                continue
+            }
             if (err.contains("impersonate") || err.contains("Cloudflare")) && !extras.contains("generic:impersonate") {
                 // Site blocks non-browser TLS fingerprints: ask yt-dlp to impersonate a browser.
                 extras += ["--extractor-args", "generic:impersonate"]
@@ -972,15 +981,7 @@ enum Downloaders {
             }
             if err.contains("INNERTUBE_CONTEXT") || err.contains("extractor error") {
                 // YouTube sometimes breaks when logins or cookies are attached. Try without them, then another client.
-                if base.contains("--cookies-from-browser") || base.contains(where: { $0.hasPrefix("Cookie:") }) {
-                    var cleaned: [String] = []
-                    var skip = false
-                    for (i, x) in base.enumerated() {
-                        if skip { skip = false; continue }
-                        if x == "--cookies-from-browser" { skip = true; continue }
-                        if x == "--add-header", i + 1 < base.count, base[i + 1].hasPrefix("Cookie:") { skip = true; continue }
-                        cleaned.append(x)
-                    }
+                if let cleaned = Checks.withoutLogins(base) {
                     base = cleaned
                     progress(-1, "Retrying without logins…")
                     continue
@@ -1003,6 +1004,9 @@ enum Downloaders {
                 }
             }
             break
+        }
+        if loginRefused {
+            lastError = "Instagram refused your login, and the post didn't open without it. It may be private. " + lastError
         }
         throw DLError.msg(lastError)
     }

@@ -94,5 +94,13 @@ check(Checks.addressKey("https://youtube.com/watch?v=aaa") != Checks.addressKey(
 check(Checks.addressKey("magnet:?xt=urn:btih:ABC123&dn=One") != Checks.addressKey("magnet:?xt=urn:btih:DEF456&dn=One"), "magnets with the same name but different hashes")
 check(Checks.addressKey("magnet:?xt=urn:btih:ABC123&dn=One") == Checks.addressKey("magnet:?dn=Other&xt=urn:btih:abc123"), "same magnet hash is the same torrent")
 
+let refused = "ERROR: [Instagram] abc: Video info extraction failed: HTTP Error 401: Unauthorized"
+check(Checks.instagramRefusedLogin(refused), "Instagram 401 means the login was refused")
+check(!Checks.instagramRefusedLogin("ERROR: [Instagram] abc: HTTP Error 404: Not Found"), "Instagram 404 is not a refused login")
+check(!Checks.instagramRefusedLogin("ERROR: [Vimeo] abc: HTTP Error 401: Unauthorized"), "401 from another site is left alone")
+check(Checks.withoutLogins(["-N", "8", "--cookies-from-browser", "chrome", "--add-header", "Cookie:a=b", "--add-header", "Accept-Language:en"])!
+      == ["-N", "8", "--add-header", "Accept-Language:en"], "logins removed, other options kept")
+check(Checks.withoutLogins(["-N", "8", "--add-header", "Accept-Language:en"]) == nil, "no login to remove")
+
 print(failures == 0 ? "\nAll checks passed." : "\n\(failures) check(s) failed.")
 exit(failures == 0 ? 0 : 1)
