@@ -6,12 +6,6 @@ enum Paths {
         let fm = FileManager.default
         let root = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let u = root.appendingPathComponent("Doddy", isDirectory: true)
-        // Earlier builds were called NeatMac: bring their history and tools across once.
-        let old = root.appendingPathComponent("NeatMac", isDirectory: true)
-        if !fm.fileExists(atPath: u.path), fm.fileExists(atPath: old.path) {
-            try? fm.moveItem(at: old, to: u)
-            try? fm.removeItem(at: u.appendingPathComponent("host.sh"))   // rewritten for the new name at launch
-        }
         try? fm.createDirectory(at: u, withIntermediateDirectories: true)
         return u
     }()
@@ -310,8 +304,6 @@ enum AppLog {
         let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Logs", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        // The old NeatMac log is not carried over (it may hold details from before the clean-up rules).
-        for old in ["neatmac.log", "neatmac.log.old"] { try? FileManager.default.removeItem(at: dir.appendingPathComponent(old)) }
         return dir.appendingPathComponent("doddy.log")
     }()
 

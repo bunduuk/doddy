@@ -122,7 +122,7 @@ enum Maintenance {
         let week: TimeInterval = 7 * 86_400
         let old: [URL] = leftovers(manager: manager).map(\.url).filter { u in
             let name = u.lastPathComponent
-            guard name.hasPrefix(".doddy-") || name.hasPrefix(".neatmac-") else { return false }
+            guard name.hasPrefix(".doddy-") else { return false }
             let d = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
             return Date().timeIntervalSince(d) > week
         }
@@ -154,7 +154,7 @@ enum Maintenance {
                                         options: [], errorHandler: nil) else { continue }
             for case let u as URL in e {
                 let name = u.lastPathComponent
-                let isTmpDir = [".doddy-tmp-", ".doddy-hls-", ".neatmac-tmp-", ".neatmac-hls-"].contains { name.hasPrefix($0) }
+                let isTmpDir = [".doddy-tmp-", ".doddy-hls-"].contains { name.hasPrefix($0) }
                 let isPart = partExts.contains(u.pathExtension.lowercased()) || name.contains(".part-Frag")
                 if isTmpDir { e.skipDescendants() }
                 guard isTmpDir || isPart else { continue }
@@ -342,7 +342,7 @@ enum Preview {
         for old in (try? fm.contentsOfDirectory(at: tempDir(), includingPropertiesForKeys: nil)) ?? [] { try? fm.removeItem(at: old) }
         var file: URL?
 
-        if isDir.boolValue, (dest.lastPathComponent.hasPrefix(".doddy-hls-") || dest.lastPathComponent.hasPrefix(".neatmac-hls-")) {
+        if isDir.boolValue, dest.lastPathComponent.hasPrefix(".doddy-hls-") {
             // Joining the parts can take a while for a long video: done off the main thread.
             Task.detached(priority: .userInitiated) {
                 let f = hlsPreview(dir: dest)
